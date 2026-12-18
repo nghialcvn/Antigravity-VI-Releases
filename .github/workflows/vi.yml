@@ -1,0 +1,161 @@
+name: Antigravity VI
+on:
+  schedule:
+    - cron: '17 0,6,12,18 * * *'
+  workflow_dispatch:
+    inputs:
+      test:
+        description: 'Chạy thử cả bước ký, không phát hành'
+        type: boolean
+        required: true
+        default: true
+permissions: {}
+concurrency:
+  group: vi-stable
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'nghialcvn/Antigravity-VI-Releases' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      version: ${{ steps.check.outputs.version }}
+      old: ${{ steps.check.outputs.old }}
+      publish: ${{ steps.check.outputs.publish }}
+      sha: ${{ steps.compile.outputs.sha }}
+      code: ${{ steps.compile.outputs.code }}
+    steps:
+      - name: Verify pinned VI tooling
+        env:
+          TOOL: ${{ secrets.VI_BUILD_B64 }}
+        run: |
+          printf '%s' "$TOOL" | base64 -d > build.py
+          echo "9ff169512890e8f0da75eb8a5f919aed703aef54a8ea87d0f8ce48b43c766fc2  build.py" | sha256sum -c -
+      - name: Compare stable releases and verify downloads
+        id: check
+        env:
+          TEST: ${{ inputs.test }}
+        run: python build.py check
+      - name: Prepare VI patches and Android tools
+        if: steps.check.outputs.build == 'true'
+        env:
+          PATCH: ${{ secrets.VI_PATCH_B64 }}
+        run: |
+          printf '%s' "$PATCH" | base64 -d > patch.gz
+          echo "ac9633996940c813d248f08a3a1542aa886ce52749a96e6cd446889009fc39fa  patch.gz" | sha256sum -c -
+          tar xzf patch.gz
+          mkdir sdk
+          if [[ ! -x "$ANDROID_HOME/build-tools/35.0.0/aapt" || ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ]]; then
+            sdkmanager 'build-tools;35.0.0' 'platforms;android-35'
+          fi
+          ln -s "$ANDROID_HOME/build-tools/35.0.0" sdk/android-15
+          ln -s "$ANDROID_HOME/platforms/android-35" sdk/android-35
+          echo "$JAVA_HOME_21_X64/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_PATH"
+      - name: Compile and test Vietnamese UI, vault, update policy and runtime
+        if: steps.check.outputs.build == 'true'
+        id: compile
+        env:
+          V: ${{ steps.check.outputs.version }}
+          OLD: ${{ steps.check.outputs.old }}
+        run: python build.py build "$V" "$OLD"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.check.outputs.build == 'true'
+        with:
+          name: unsigned
+          path: Antigravity-VI-*.apk
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+  sign:
+    needs: build
+    if: needs.build.outputs.build == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: unsigned
+      - name: Validate APK identity
+        env:
+          V: ${{ needs.build.outputs.version }}
+          CODE: ${{ needs.build.outputs.code }}
+          SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          [[ "$V" =~ ^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}$ && "$CODE" =~ ^[0-9]+$ && "$SHA" =~ ^[a-f0-9]{64}$ ]]
+          f="Antigravity-VI-$V-vi.1.apk"
+          [[ "$(sha256sum "$f" | cut -d' ' -f1)" == "$SHA" ]]
+          bt="$ANDROID_HOME/build-tools/35.0.0"
+          if [[ ! -x "$bt/apksigner" ]]; then sdkmanager 'build-tools;35.0.0'; fi
+          "$bt/aapt" dump badging "$f" > info
+          grep -F "package: name='com.agy' versionCode='$CODE' versionName='$V-vi.1'" info
+          ! grep -E 'MANAGE_EXTERNAL_STORAGE|permission.CAMERA|SHIZUKU|WRITE_EXTERNAL_STORAGE' info || exit 1
+          "$bt/zipalign" -c -p 4 "$f"
+          echo "FILE=$f" >> "$GITHUB_ENV"
+          mkdir signed
+      - name: Sign only the verified package
+        env:
+          KEY: ${{ secrets.VI_P12_B64 }}
+          PASS: ${{ secrets.VI_PASSWORD }}
+        run: |
+          umask 077
+          keyfile=$(mktemp)
+          trap 'rm -f "$keyfile"' EXIT
+          printf '%s' "$KEY" | base64 -d > "$keyfile"
+          unset KEY
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign --ks "$keyfile" --ks-pass env:PASS --ks-key-alias agyvi --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false --out "signed/$FILE" "$FILE"
+      - name: Verify VI certificate
+        id: verify
+        run: |
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "signed/$FILE" > cert
+          grep -Fx 'Signer #1 certificate SHA-256 digest: b2d0667331633d5e4b86800b16ccca9ff2fa472a6b55eed458515a2caa94bc77' cert
+          grep -E '^Verified using v[23] .*: true' cert
+          echo "sha=$(sha256sum "signed/$FILE" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: needs.build.outputs.publish == 'true'
+        with:
+          name: signed
+          path: signed/*.apk
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+  publish:
+    needs: [build, sign]
+    if: needs.build.outputs.publish == 'true' && github.ref == 'refs/heads/main' && !inputs.test
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: signed
+      - name: Publish stable APK after verifying draft digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OLD: ${{ needs.build.outputs.old }}
+          V: ${{ needs.build.outputs.version }}
+          SHA: ${{ needs.sign.outputs.sha }}
+        run: |
+          [[ "$V" =~ ^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}$ ]]
+          tag="v$V-vi.1"
+          file="Antigravity-VI-$V-vi.1.apk"
+          [[ "$(sha256sum "$file" | cut -d' ' -f1)" == "$SHA" ]]
+          latest() { gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name'; }
+          [[ "$(latest)" == "$OLD" ]]
+          notes="Bản VI phi thương mại dựa trên [Yhoanes](https://github.com/Yhoanes/antigravity-android/releases/tag/v$V). Giữ giao diện VI 2.41.2, Android Keystore và cập nhật trong ứng dụng. Bấm Dừng trước khi cài. Bản tự động chưa thử trên thiết bị thật.
+
+          Android v2.29.0–$V engineering, Marketplace OTA, reverse-engineering suite integration, voice relay and runtime optimizations by [Yhoanes](https://github.com/Yhoanes/antigravity-android).
+
+          SHA-256 \`$SHA\`"
+          gh release create "$tag" "$file" --target "$GITHUB_SHA" --title "Antigravity VI $V-vi.1" --notes "$notes" --draft
+          id=$(gh release view "$tag" --json apiUrl --jq .apiUrl | rev | cut -d/ -f1 | rev)
+          [[ "$id" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/releases/$id" | jq -e --arg f "$file" --arg d "sha256:$SHA" '.draft and (.assets|length==1) and .assets[0].name==$f and .assets[0].digest==$d'
+          [[ "$(latest)" == "$OLD" ]]
+          gh release edit "$tag" --draft=false --latest
+          [[ "$(latest)" == "$tag" ]]
