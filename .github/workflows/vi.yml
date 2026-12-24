@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:
-      build: ${{ steps.check.outputs.build }}
+      build: ${{ steps.compile.outputs.ready }}
       version: ${{ steps.check.outputs.version }}
       old: ${{ steps.check.outputs.old }}
       publish: ${{ steps.check.outputs.publish }}
@@ -42,12 +42,46 @@ jobs:
           echo "f81f55154240ccfe7c7632404f4af1102ced0a269a86126d9baafade7f5a06d5  adapt.py" | sha256sum -c -
           python adapt.py
           echo "56a61538498a064e9b3c26b2269aa6d304eba7f0f11fce585a703ebabbe3bf93  build.py" | sha256sum -c -
+      - name: Pin VI host and select core-only mode
+        env:
+          ENGINE: ${{ secrets.VI_ENGINE_V4 }}
+        run: |
+          printf '%s\n' "$ENGINE" | tr -d '\r' > isolate.py
+          echo "acdd7bd7594bddceb9801fdffa9f42302280956bfba738643af79a122659cb48  isolate.py" | sha256sum -c -
+          python isolate.py
+          echo "caeacc248e2b5275dff1924557aa6ecb8a137095da525dc3df3302c0242995d1  build.py" | sha256sum -c -
       - name: Compare stable releases and verify downloads
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
           TEST: ${{ inputs.test }}
-        run: python build.py check
+        run: |
+          for delay in 5 15 0; do
+            if GITHUB_OUTPUT="$PWD/check.out" python build.py check 2>errors; then
+              cat check.out >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            rm -f check.out
+            if [[ $delay == 0 ]] || ! grep -Eq 'CalledProcessError|curl:|HTTP 5[0-9]{2}' errors; then
+              echo "::error::Không xác minh được bản tải hoặc thông tin phát hành. Giữ bản VI hiện tại."
+              exit 1
+            fi
+            sleep "$delay"
+          done
+      - name: Load fixed Android host and verified VI assets
+        if: steps.check.outputs.build == 'true'
+        env:
+          V: ${{ steps.check.outputs.version }}
+        run: |
+          fetch() { curl -fsSL --proto '=https' --retry 3 --retry-all-errors --max-time 300 --max-filesize 367001600 "$1" -o "$2"; }
+          if [[ "$V" == 2.43.3 ]]; then cp new.tgz host.tgz; else
+            fetch https://codeload.github.com/Yhoanes/antigravity-android/tar.gz/refs/tags/v2.43.3 host.tgz
+          fi
+          hash=73f4976707fe086b72a8074d0674d971d39457ff0c54eda93ba1463e7b9430b8
+          if [[ $(sha256sum previous.apk | cut -d' ' -f1) == "$hash" ]]; then cp previous.apk host.apk; else
+            fetch https://github.com/nghialcvn/Antigravity-VI-Releases/releases/download/v2.43.3-vi.1/Antigravity-VI-2.43.3-vi.1.apk host.apk
+          fi
+          echo "$hash  host.apk" | sha256sum -c -
       - name: Prepare VI patches and Android tools
         if: steps.check.outputs.build == 'true'
         env:
@@ -70,18 +104,86 @@ jobs:
         env:
           V: ${{ steps.check.outputs.version }}
           OLD: ${{ steps.check.outputs.old }}
-        run: python build.py build "$V" "$OLD"
+        run: |
+          if python build.py build "$V" "$OLD" 2>build.log; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          else
+            reason=$(tail -1 build.log)
+            case "$reason" in
+              "RuntimeError: Review token storage"|"RuntimeError: Runtime layout changed"|"RuntimeError: Incompatible config"|"RuntimeError: Review changed license"|"RuntimeError: Review core mismatch")
+                echo "::warning::Tạm giữ $V. $reason"
+                echo "Chưa ký hoặc phát hành $V. $reason. Giữ $OLD." >> "$GITHUB_STEP_SUMMARY"
+                echo 'ready=false' >> "$GITHUB_OUTPUT" ;;
+              *) echo "::error::Kiểm tra bản VI $V thất bại. Giữ $OLD."
+                 grep -Ex 'RuntimeError: (Bad embedded core|Wrong signing certificate|Package/version mismatch|Review Android changes|Baseline mismatch|Review manifest)' build.log || true
+                 exit 1 ;;
+            esac
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: steps.check.outputs.build == 'true'
+        if: steps.compile.outputs.ready == 'true'
         with:
           name: unsigned
           path: Antigravity-VI-*.apk
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
-  sign:
+  smoke:
     needs: build
-    if: needs.build.outputs.build == 'true' && github.ref == 'refs/heads/main'
+    if: needs.build.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      ready: ${{ steps.probe.outputs.ready }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: unsigned
+      - name: Prepare isolated ARM64 runtime
+        env:
+          SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          [[ "$SHA" =~ ^[a-f0-9]{64}$ ]]
+          [[ $(sha256sum Antigravity-VI-*.apk | cut -d' ' -f1) == "$SHA" ]]
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends qemu-user-static
+          mkdir -p box/{tmp,home,etc}
+          cp /usr/bin/qemu-aarch64-static box/qemu
+          unzip -qo Antigravity-VI-*.apk 'assets/runtime/*' 'assets/web/*' -d box
+          chmod +x box/assets/runtime/bin/*
+          proof="vi-$(cat /proc/sys/kernel/random/uuid).bin"
+          head -c32 /dev/urandom > "box/assets/web/$proof"
+          echo "PROOF=$proof" >> "$GITHUB_ENV"
+          chmod -R a+rX box
+          tar -C box -cf - . | docker import - vi-probe:local
+      - name: Test offline startup and private HTTPS challenge
+        id: probe
+        env:
+          V: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          r=/assets/runtime
+          trap 'docker rm -f vi-test >/dev/null 2>&1 || true' EXIT
+          docker run -d --name vi-test --network none --read-only --cap-drop ALL --user 65534:65534 --security-opt no-new-privileges --memory 4g --pids-limit 512 --tmpfs /tmp:mode=1777 --tmpfs /home:mode=1777 -w /home \
+            -e HOME=/home -e TMPDIR=/tmp -e GODEBUG=netdns=go -e ANTIGRAVITY_APP_DATA_DIR=/home/.gemini/antigravity-app -e ANTIGRAVITY_VSCODE_HOST=1 -e SSL_CERT_FILE=$r/certs/ca-certificates.crt -e PATH=$r/bin \
+            vi-probe:local /qemu $r/bin/libloader.so --library-path $r/lib --preload $r/lib/liblse_compat.so $r/bin/liblanguage_server.so --standalone --override_ide_name antigravity --subclient_type hub --override_ide_version "$V" --override_user_agent_name antigravity --https_server_port 45158 --csrf_token offline-test --app_data_dir antigravity-app --web_bundle_path /assets/web --api_server_url https://generativelanguage.googleapis.com --cloud_code_endpoint https://daily-cloudcode-pa.googleapis.com --enable_sidecars --disable_telemetry=true
+          pid=$(docker inspect -f '{{.State.Pid}}' vi-test)
+          for i in {1..45}; do
+            [[ "$pid" -gt 0 && $(docker inspect -f '{{.State.Running}}' vi-test) == true ]] || break
+            if sudo nsenter -t "$pid" -n curl --noproxy '*' -kfs --http1.1 --max-filesize 32 --max-time 2 -D headers "https://127.0.0.1:45158/$PROOF" > reply &&
+              grep -qi '^Content-Length: 32[[:space:]]*$' headers && grep -q '^HTTP/1.1 200 ' headers &&
+              cmp -s reply "box/assets/web/$PROOF" && [[ $(docker inspect -f '{{.State.Running}}' vi-test) == true ]]; then
+              echo 'ready=true' >> "$GITHUB_OUTPUT"
+              echo "Lõi $V khởi động và trả đúng 32 byte qua HTTPS nội bộ." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo 'ready=false' >> "$GITHUB_OUTPUT"
+          echo "::warning::Lõi $V chưa qua kiểm tra HTTPS. Giữ bản VI đang phát hành."
+          echo "Chặn ký và phát hành $V vì lõi không phản hồi đúng." >> "$GITHUB_STEP_SUMMARY"
+  sign:
+    needs: [build, smoke]
+    if: needs.smoke.outputs.ready == 'true' && needs.build.outputs.build == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -158,7 +260,7 @@ jobs:
           [[ "$(sha256sum "$file" | cut -d' ' -f1)" == "$SHA" ]]
           latest() { gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name'; }
           [[ "$(latest)" == "$OLD" ]]
-          notes="Bản VI phi thương mại dựa trên [Yhoanes](https://github.com/Yhoanes/antigravity-android/releases/tag/v$V). Giữ giao diện VI 2.41.2, không bật Companion Host. Bảo vệ cả tệp token unified bằng Android Keystore khi dừng bình thường. Bấm Dừng trước khi cài. Bản tự động chưa thử trên thiết bị thật.
+          notes="Bản VI phi thương mại dựa trên [Yhoanes](https://github.com/Yhoanes/antigravity-android/releases/tag/v$V). Chỉ cập nhật lõi tương thích. Giữ nền Android VI 2.43.3 và giao diện VI 2.41.2, không bật Companion Host. Bảo vệ cả tệp token unified bằng Android Keystore khi dừng bình thường. Bấm Dừng trước khi cài. Bản tự động chưa thử trên thiết bị thật.
 
           Android v2.29.0–$V engineering, Marketplace OTA, reverse-engineering suite integration, voice relay and runtime optimizations by [Yhoanes](https://github.com/Yhoanes/antigravity-android).
 
