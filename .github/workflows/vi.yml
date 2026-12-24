@@ -15,6 +15,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   build:
+    permissions:
+      contents: read
     if: github.repository == 'nghialcvn/Antigravity-VI-Releases' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -32,9 +34,18 @@ jobs:
         run: |
           printf '%s' "$TOOL" | base64 -d > build.py
           echo "a18d6ab31627c10995ff006c7c3cf48a8e197a0f693847b5a4d61fa5944923e4  build.py" | sha256sum -c -
+      - name: Verify and apply VI compatibility changes
+        env:
+          COMPAT: ${{ secrets.VI_COMPAT_43 }}
+        run: |
+          printf '%s\n' "$COMPAT" | tr -d '\r' > adapt.py
+          echo "f81f55154240ccfe7c7632404f4af1102ced0a269a86126d9baafade7f5a06d5  adapt.py" | sha256sum -c -
+          python adapt.py
+          echo "56a61538498a064e9b3c26b2269aa6d304eba7f0f11fce585a703ebabbe3bf93  build.py" | sha256sum -c -
       - name: Compare stable releases and verify downloads
         id: check
         env:
+          GH_TOKEN: ${{ github.token }}
           TEST: ${{ inputs.test }}
         run: python build.py check
       - name: Prepare VI patches and Android tools
@@ -147,7 +158,7 @@ jobs:
           [[ "$(sha256sum "$file" | cut -d' ' -f1)" == "$SHA" ]]
           latest() { gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name'; }
           [[ "$(latest)" == "$OLD" ]]
-          notes="Bản VI phi thương mại dựa trên [Yhoanes](https://github.com/Yhoanes/antigravity-android/releases/tag/v$V). Giữ giao diện VI 2.41.2, Android Keystore và cập nhật trong ứng dụng. Bấm Dừng trước khi cài. Bản tự động chưa thử trên thiết bị thật.
+          notes="Bản VI phi thương mại dựa trên [Yhoanes](https://github.com/Yhoanes/antigravity-android/releases/tag/v$V). Giữ giao diện VI 2.41.2, không bật Companion Host. Bảo vệ cả tệp token unified bằng Android Keystore khi dừng bình thường. Bấm Dừng trước khi cài. Bản tự động chưa thử trên thiết bị thật.
 
           Android v2.29.0–$V engineering, Marketplace OTA, reverse-engineering suite integration, voice relay and runtime optimizations by [Yhoanes](https://github.com/Yhoanes/antigravity-android).
 
