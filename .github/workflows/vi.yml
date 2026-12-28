@@ -264,6 +264,9 @@ jobs:
           echo "::warning::Lõi $V chưa qua kiểm tra HTTPS. Giữ bản VI đang phát hành."
           echo "Chặn ký và phát hành $V vì lõi không phản hồi đúng." >> "$GITHUB_STEP_SUMMARY"
   sign:
+    # Delete the unsigned artifact only once its isolated runtime test and signature verification have succeeded.
+    permissions:
+      actions: write
     needs: [build, smoke]
     if: needs.smoke.outputs.ready == 'true' && needs.build.outputs.build == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
@@ -311,8 +314,22 @@ jobs:
           grep -Fx 'Signer #1 certificate SHA-256 digest: b2d0667331633d5e4b86800b16ccca9ff2fa472a6b55eed458515a2caa94bc77' cert
           grep -E '^Verified using v[23] .*: true' cert
           echo "sha=$(sha256sum "signed/$FILE" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Remove verified unsigned APK before any signed upload
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The signing job has finished using the unsigned file. Re-run all jobs if later signing/publication fails.
+          ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | select(.name == "unsigned") | .id')
+          for id in $ids; do
+            [[ "$id" =~ ^[0-9]+$ ]]
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" --silent
+          done
+          test -z "$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | select(.name == "unsigned") | .id')"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: needs.build.outputs.publish == 'true'
+        if: needs.build.outputs.publish == 'true' && github.event_name != 'push' && !inputs.test
         with:
           name: signed
           path: signed/*.apk
@@ -381,7 +398,7 @@ jobs:
           done
   cleanup-test:
     needs: [build, sign]
-    if: ${{ always() && needs.sign.result == 'success' && needs.build.outputs.publish != 'true' }}
+    if: ${{ always() && needs.sign.result == 'success' && (needs.build.outputs.publish != 'true' || github.event_name == 'push' || inputs.test) }}
     permissions:
       actions: write
     runs-on: ubuntu-24.04
