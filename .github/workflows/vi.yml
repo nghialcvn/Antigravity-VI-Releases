@@ -12,6 +12,16 @@ on:
         type: boolean
         required: true
         default: true
+      expected_version:
+        description: 'Phiên bản VI yêu cầu (để trống khi tự động)'
+        type: string
+        required: false
+        default: ''
+      expected_source:
+        description: 'Dấu vân tay mã nguồn đã kiểm thử (không bắt buộc)'
+        type: string
+        required: false
+        default: ''
 permissions: {}
 concurrency:
   group: vi-stable
@@ -82,10 +92,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TEST: ${{ github.event_name == 'push' || inputs.test == true }}
-          VI_BASELINE_FINGERPRINT: 'bd59f8defeafde85eb013e21364b61b96f420aef977ddcc0ee96fc015fb5c2a2'
+          VI_BASELINE_FINGERPRINT: '81633f7742dfb92e7ce62f3e8e04d7d932e51681b61598d542e1b8ab8d6dc10c'
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+          EXPECTED_SOURCE: ${{ inputs.expected_source }}
         run: |
+          if [[ -n "$EXPECTED_SOURCE" ]]; then
+            [[ "$EXPECTED_SOURCE" =~ ^[0-9a-f]{64}$ && "$EXPECTED_SOURCE" == "$VI_SOURCE_FINGERPRINT" ]] || { echo "::error::Source differs from the verified candidate."; exit 1; }
+          fi
           for delay in 5 15 0; do
             if GITHUB_OUTPUT="$PWD/check.out" python build.py check 2>errors; then
+              if [[ -n "$EXPECTED_VERSION" ]]; then
+                [[ "$EXPECTED_VERSION" =~ ^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}-vi\.[0-9]{1,5}$ ]] && grep -Fxq "vi_version=$EXPECTED_VERSION" check.out && grep -Fxq 'build=true' check.out || { echo "::error::Requested VI version is not the next candidate."; exit 1; }
+                if [[ "$TEST" != "true" ]]; then grep -Fxq 'publish=true' check.out || { echo "::error::Requested candidate is not publishable."; exit 1; }; fi
+              fi
               cat check.out >> "$GITHUB_OUTPUT"
               exit 0
             fi
