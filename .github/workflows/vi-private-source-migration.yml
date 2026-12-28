@@ -1,0 +1,105 @@
+name: VI private source migration (one time)
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: vi-private-source-migration
+  cancel-in-progress: false
+jobs:
+  migrate:
+    if: github.repository == 'nghialcvn/Antigravity-VI-Releases' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify source checksums and commit to the authorized private repository
+        shell: bash
+        env:
+          VI_MIGRATION_TOKEN: ${{ secrets.VI_MIGRATION_TOKEN }}
+          VI_BUILD_CODE: ${{ secrets.VI_BUILD_V2_B64 }}
+          VI_ADAPT_CODE: ${{ secrets.VI_COMPAT_43 }}
+          VI_ISOLATE_CODE: ${{ secrets.VI_ENGINE_V4 }}
+          VI_PATCH_CODE: ${{ secrets.VI_PATCH_V2_B64 }}
+        run: |
+          python3 - <<'PY'
+          import os, base64, hashlib, json, urllib.request, urllib.error, sys
+          
+          # Only the four verified, code-only inputs from the existing production pipeline.
+          specs = [
+              ("build.py", "VI_BUILD_CODE", True, "a18d6ab31627c10995ff006c7c3cf48a8e197a0f693847b5a4d61fa5944923e4"),
+              ("adapt.py", "VI_ADAPT_CODE", False, "f81f55154240ccfe7c7632404f4af1102ced0a269a86126d9baafade7f5a06d5"),
+              ("isolate.py", "VI_ISOLATE_CODE", False, "acdd7bd7594bddceb9801fdffa9f42302280956bfba738643af79a122659cb48"),
+              ("patch.gz", "VI_PATCH_CODE", True, "dde72c0d28936727f8d304e315d68e566663dac03c6d7a027228753d138dd6d3"),
+          ]
+          destination = "https://api.github.com/repos/nghialcvn/Antigravity-VI"
+          token = os.environ.pop("VI_MIGRATION_TOKEN", "")
+          if not token:
+              sys.exit("Migration token missing.")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect())
+          def api(method, path, payload=None):
+              body = None if payload is None else json.dumps(payload).encode("utf-8")
+              req = urllib.request.Request(destination + path, data=body, method=method, headers={
+                  "Authorization": "Bearer " + token,
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "VI-source-migration",
+              })
+              try:
+                  with opener.open(req, timeout=60) as resp:
+                      return json.load(resp)
+              except urllib.error.HTTPError as exc:
+                  sys.exit("GitHub API request failed with HTTP " + str(exc.code) + ".")
+              except Exception:
+                  sys.exit("GitHub API request failed.")
+          def verify_destination():
+              repo = api("GET", "")
+              if not (repo.get("id") == 1514967933 and repo.get("full_name") == "nghialcvn/Antigravity-VI" and repo.get("private") is True and repo.get("visibility") == "private" and repo.get("default_branch") == "main"):
+                  sys.exit("Destination identity or privacy check failed.")
+          verify_destination()
+          files = {}
+          for filename, env, encoded, digest in specs:
+              raw = os.environ.pop(env, "")
+              if not raw:
+                  sys.exit("Missing code input: " + filename)
+              try:
+                  data = base64.b64decode(raw.replace("\n", ""), validate=True) if encoded else (raw + "\n").replace("\r", "").encode("utf-8")
+              except Exception:
+                  sys.exit("Invalid code input encoding: " + filename)
+              if hashlib.sha256(data).hexdigest() != digest:
+                  sys.exit("Checksum mismatch: " + filename)
+              files[filename] = data
+              print("Verified " + filename)
+          head = api("GET", "/git/ref/heads/main")["object"]["sha"]
+          tree = api("GET", "/git/commits/" + head)["tree"]["sha"]
+          existing = {item["path"]: item for item in api("GET", "/git/trees/" + tree)["tree"]}
+          entries = []
+          for filename, data in files.items():
+              expected = hashlib.sha1(("blob " + str(len(data)) + "\0").encode("ascii") + data).hexdigest()
+              if filename in existing:
+                  if existing[filename].get("sha") != expected:
+                      sys.exit("Existing source differs; refusing overwrite: " + filename)
+                  continue
+              verify_destination()
+              blob = api("POST", "/git/blobs", {"content": base64.b64encode(data).decode("ascii"), "encoding":"base64"})
+              if blob.get("sha") != expected:
+                  sys.exit("Blob verification failed: " + filename)
+              entries.append({"path":filename, "mode":"100644", "type":"blob", "sha":expected})
+          if entries:
+              verify_destination()
+              newtree = api("POST", "/git/trees", {"base_tree":tree, "tree":entries})["sha"]
+              commit = api("POST", "/git/commits", {"message":"Migrate four verified VI source packages", "tree":newtree, "parents":[head]})["sha"]
+              verify_destination()
+              api("PATCH", "/git/refs/heads/main", {"sha":commit, "force":False})
+          verify_destination()
+          final_head = api("GET", "/git/ref/heads/main")["object"]["sha"]
+          final_tree = api("GET", "/git/commits/" + final_head)["tree"]["sha"]
+          final_entries = {item["path"]: item for item in api("GET", "/git/trees/" + final_tree)["tree"]}
+          for filename, data in files.items():
+              expected = hashlib.sha1(("blob " + str(len(data)) + "\0").encode("ascii") + data).hexdigest()
+              if final_entries.get(filename, {}).get("sha") != expected:
+                  sys.exit("Final verification failed: " + filename)
+          print("All four source files verified in private main; commit " + final_head)
+          PY
